@@ -44,7 +44,7 @@ fn check_nix_available() -> Result<()> {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !ok {
-        bail!("`nix` was not found on PATH (or `nix --version` failed). flake2buck shells out to nix to resolve and build the flake, so it needs to be installed.");
+        bail!("`nix` was not found on PATH (or `nix --version` failed). flake2buck shells out to nix to resolve the flake's dependency graph (and to pre-build the handful of nix-internal builtins buck2 can't reimplement itself), so it needs to be installed.");
     }
     Ok(())
 }
@@ -67,9 +67,20 @@ fn prepare_out_dir(out: &PathBuf, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Picks the output to alias a requested flake ref at: "out" if present,
-/// otherwise whichever output name sorts first.
-fn primary_output(outputs: &std::collections::HashMap<String, String>) -> Option<String> {
+/// Picks the output to alias a requested flake ref at: nix's own declared
+/// default output (`preferred`, from `nix::default_output_name`) if it names
+/// one of the outputs actually present; else "out" if present; else
+/// whichever output name sorts first. The middle two are a defensive
+/// fallback for the rare case `.outputName` couldn't be determined — most
+/// packages don't override their default output, so "out" is right far more
+/// often than not, but curl (outputBin = "bin") is a real counterexample
+/// this was silently wrong for before `default_output_name` existed.
+fn primary_output(outputs: &std::collections::HashMap<String, String>, preferred: Option<&str>) -> Option<String> {
+    if let Some(name) = preferred {
+        if let Some(path) = outputs.get(name) {
+            return Some(path.clone());
+        }
+    }
     if let Some(path) = outputs.get("out") {
         return Some(path.clone());
     }
@@ -106,35 +117,35 @@ fn main() -> Result<()> {
     let mut lock_roots = Vec::new();
 
     for flake_ref in &flake_refs {
-        eprintln!("flake2buck: building {flake_ref}...");
-        let built = nix::build_flake_output(flake_ref)
-            .with_context(|| format!("failed to build {flake_ref}"))?;
+        eprintln!("flake2buck: resolving {flake_ref}...");
+        let output = nix::resolve_flake_output(flake_ref)
+            .with_context(|| format!("failed to resolve {flake_ref}"))?;
 
-        for output in &built {
-            eprintln!("flake2buck: reading build closure of {flake_ref} ({})...", output.drv_path);
-            graph
-                .merge_recursive_closure(&output.drv_path)
-                .with_context(|| format!("failed to read the derivation closure of {flake_ref}"))?;
+        eprintln!("flake2buck: reading build closure of {flake_ref} ({})...", output.drv_path);
+        graph
+            .merge_recursive_closure(&output.drv_path)
+            .with_context(|| format!("failed to read the derivation closure of {flake_ref}"))?;
 
-            let Some(primary_path) = primary_output(&output.outputs) else {
-                bail!("{flake_ref} ({}) has no outputs at all", output.drv_path);
-            };
-            let alias = unique_alias(&mut alias_names_taken, naming::alias_name_for_attr(flake_ref));
-            graph.roots.push((alias.clone(), primary_path.clone()));
-            lock_roots.push(serde_json::json!({
-                "alias": alias,
-                "flake_ref": flake_ref,
-                "drv_path": output.drv_path,
-                "outputs": output.outputs,
-            }));
-        }
+        let preferred_output = nix::default_output_name(flake_ref)
+            .with_context(|| format!("failed to determine the default output of {flake_ref}"))?;
+        let Some(primary_path) = primary_output(&output.outputs, preferred_output.as_deref()) else {
+            bail!("{flake_ref} ({}) has no outputs at all", output.drv_path);
+        };
+        let alias = unique_alias(&mut alias_names_taken, naming::alias_name_for_attr(flake_ref));
+        graph.roots.push((alias.clone(), primary_path.clone()));
+        lock_roots.push(serde_json::json!({
+            "alias": alias,
+            "flake_ref": flake_ref,
+            "drv_path": output.drv_path,
+            "outputs": output.outputs,
+        }));
     }
 
     eprintln!(
-        "flake2buck: {} derivations in the closure, checking that every output is realized locally...",
+        "flake2buck: {} derivations in the closure; pre-building any that use a nix builtin builder buck2 can't re-run itself...",
         graph.nodes.len()
     );
-    graph.realize_missing()?;
+    graph.realize_unsupported_builtins()?;
 
     prepare_out_dir(&cli.out, cli.force)?;
 
