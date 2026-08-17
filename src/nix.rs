@@ -142,6 +142,12 @@ struct RawDerivation {
     outputs: HashMap<String, RawOutput>,
     #[serde(default)]
     env: HashMap<String, String>,
+    /// Present on derivations built with `__structuredAttrs = true` (most of
+    /// nixpkgs' stdenv these days), which moves most attrs — including
+    /// `NIX_MAIN_PROGRAM` — out of the plain string-only `env` map and into
+    /// this arbitrary-JSON blob instead.
+    #[serde(rename = "structuredAttrs", default)]
+    structured_attrs: Option<serde_json::Value>,
 }
 
 impl RawDerivation {
@@ -170,6 +176,24 @@ impl RawDerivation {
             .and_then(|o| o.path.clone())
             .or_else(|| self.env.get(name).cloned())
     }
+
+    /// The executable name nix's own `nix run` would exec at
+    /// `<output>/bin/<name>`, when nixpkgs' stdenv set one (i.e.
+    /// `meta.mainProgram` was defined). Not every derivation has one —
+    /// packages with no single canonical executable (e.g. `coreutils`)
+    /// leave this unset, which is expected.
+    fn main_program(&self) -> Option<String> {
+        self.env
+            .get("NIX_MAIN_PROGRAM")
+            .cloned()
+            .or_else(|| {
+                self.structured_attrs
+                    .as_ref()?
+                    .get("NIX_MAIN_PROGRAM")?
+                    .as_str()
+                    .map(String::from)
+            })
+    }
 }
 
 /// Format-4 nix also drops the `/nix/store/` prefix from every store path in
@@ -195,6 +219,10 @@ pub struct DerivationNode {
     /// store paths this derivation's build needed: outputs of its
     /// `inputDrvs` plus its `inputSrcs`, deduped.
     pub build_inputs: Vec<String>,
+    /// The executable name at `<out>/bin/<name>`, when nixpkgs set one
+    /// (`meta.mainProgram`). `None` for derivations with no single
+    /// canonical executable.
+    pub main_program: Option<String>,
 }
 
 /// The flattened, deduplicated build closure of one or more flake outputs.
@@ -265,6 +293,7 @@ impl DerivationGraph {
                 .keys()
                 .filter_map(|name| raw.output_path(name).map(|p| (name.clone(), to_store_path(&p))))
                 .collect();
+            let main_program = raw.main_program();
 
             self.nodes.insert(
                 this_drv_path,
@@ -272,6 +301,7 @@ impl DerivationGraph {
                     name: raw.name,
                     outputs,
                     build_inputs,
+                    main_program,
                 },
             );
         }

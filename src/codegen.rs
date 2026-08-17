@@ -24,18 +24,31 @@ def _nix_store_path_impl(ctx: AnalysisContext) -> list[Provider]:
         cmd_args(["ln", "-sf", ctx.attrs.store_path, out.as_output()]),
         category = "nix_link",
     )
-    return [DefaultInfo(default_output = out)]
+    providers = [DefaultInfo(default_output = out)]
+    if ctx.attrs.main_program:
+        # nixpkgs set `meta.mainProgram`, so nix's own `nix run` would exec
+        # this same path (<out>/bin/<main_program>). Wiring RunInfo up the
+        # same way makes `buck2 run` work, not just `buck2 build`. `out` is
+        # a symlink (to the nix store path), not a real tracked directory,
+        # so `.project()` doesn't work on it — build the exec path with
+        # plain string formatting instead.
+        providers.append(RunInfo(args = cmd_args(out, format = "{}/bin/" + ctx.attrs.main_program)))
+    return providers
 
 nix_store_path = rule(
     impl = _nix_store_path_impl,
     attrs = {
         "store_path": attrs.string(doc = "Absolute /nix/store/... path this target symlinks to."),
         "deps": attrs.list(attrs.dep(), default = [], doc = "Other nix_store_path targets this derivation was built against; informational, mirrors the nix build graph for `buck2 query`."),
+        "main_program": attrs.string(default = "", doc = "If set (from nixpkgs' meta.mainProgram), the executable at <output>/bin/<main_program> — makes this target runnable via `buck2 run`."),
     },
 )
 
 def _nix_alias_impl(ctx: AnalysisContext) -> list[Provider]:
-    return [ctx.attrs.actual[DefaultInfo]]
+    providers = [ctx.attrs.actual[DefaultInfo]]
+    if RunInfo in ctx.attrs.actual:
+        providers.append(ctx.attrs.actual[RunInfo])
+    return providers
 
 nix_alias = rule(
     impl = _nix_alias_impl,
@@ -71,14 +84,15 @@ fn readme(roots: &[(String, String)]) -> String {
     s
 }
 
-fn buck_target_block(store_path: &str, deps: &[String], drv_name: Option<&str>) -> String {
+fn buck_target_block(store_path: &str, deps: &[String], drv_name: Option<&str>, main_program: Option<&str>) -> String {
     let name = target_name_for_store_path(store_path);
     let comment = drv_name.map(|n| format!("# {n}\n")).unwrap_or_default();
+    let main_program_line = main_program.map(|p| format!("    main_program = \"{p}\",\n")).unwrap_or_default();
     // Referenced from the root BUCK's aliases (a different package), so
     // these need to opt out of buck2's default same-package visibility.
     if deps.is_empty() {
         format!(
-            "{comment}nix_store_path(\n    name = \"{name}\",\n    store_path = \"{store_path}\",\n    visibility = [\"PUBLIC\"],\n)\n"
+            "{comment}nix_store_path(\n    name = \"{name}\",\n    store_path = \"{store_path}\",\n{main_program_line}    visibility = [\"PUBLIC\"],\n)\n"
         )
     } else {
         let mut dep_lines = deps
@@ -87,7 +101,7 @@ fn buck_target_block(store_path: &str, deps: &[String], drv_name: Option<&str>) 
             .collect::<Vec<_>>();
         dep_lines.sort();
         format!(
-            "{comment}nix_store_path(\n    name = \"{name}\",\n    store_path = \"{store_path}\",\n    deps = [\n{}    ],\n    visibility = [\"PUBLIC\"],\n)\n",
+            "{comment}nix_store_path(\n    name = \"{name}\",\n    store_path = \"{store_path}\",\n    deps = [\n{}    ],\n{main_program_line}    visibility = [\"PUBLIC\"],\n)\n",
             dep_lines.concat()
         )
     }
@@ -123,12 +137,18 @@ pub fn write_project(out_dir: &Path, graph: &DerivationGraph, lock_json: &serde_
     // rather than a fabrication.
     let mut deps_by_path: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let mut name_by_path: std::collections::BTreeMap<String, String> = Default::default();
+    // `meta.mainProgram` is a derivation-wide concept, but the executable
+    // only actually lives under the `out` output's `bin/` in the vast
+    // majority of packages (the ones that split a separate `bin` output are
+    // rare enough not to special-case), so only the `out`-output target
+    // gets a `main_program` wired up.
+    let mut main_program_by_path: std::collections::BTreeMap<String, String> = Default::default();
     for path in graph.all_store_paths() {
         deps_by_path.entry(path).or_default();
     }
     let mut best_producer: std::collections::HashMap<String, (usize, String, Vec<String>)> = Default::default();
     for (drv_path, node) in &graph.nodes {
-        for out_path in node.outputs.values() {
+        for (output_name, out_path) in &node.outputs {
             let candidate = (node.build_inputs.len(), drv_path.clone());
             let is_better = match best_producer.get(out_path) {
                 Some((cur_len, cur_drv_path, _)) => candidate < (*cur_len, cur_drv_path.clone()),
@@ -139,6 +159,11 @@ pub fn write_project(out_dir: &Path, graph: &DerivationGraph, lock_json: &serde_
             }
             if let Some(name) = &node.name {
                 name_by_path.insert(out_path.clone(), name.clone());
+            }
+            if output_name == "out" {
+                if let Some(main_program) = &node.main_program {
+                    main_program_by_path.insert(out_path.clone(), main_program.clone());
+                }
             }
         }
     }
@@ -152,7 +177,12 @@ pub fn write_project(out_dir: &Path, graph: &DerivationGraph, lock_json: &serde_
     for (path, mut deps) in deps_by_path {
         deps.sort();
         deps.dedup();
-        buck_file.push_str(&buck_target_block(&path, &deps, name_by_path.get(&path).map(|s| s.as_str())));
+        buck_file.push_str(&buck_target_block(
+            &path,
+            &deps,
+            name_by_path.get(&path).map(|s| s.as_str()),
+            main_program_by_path.get(&path).map(|s| s.as_str()),
+        ));
         buck_file.push('\n');
     }
     fs::write(nix_dir.join("BUCK"), buck_file)?;
@@ -186,9 +216,16 @@ mod tests {
         let glibc_out = root_dir.join("fake-store/glibc-2.38-out");
         let hello_out = root_dir.join("fake-store/hello-2.12.1-out");
         fs::create_dir_all(&glibc_out).unwrap();
-        fs::create_dir_all(&hello_out).unwrap();
+        fs::create_dir_all(hello_out.join("bin")).unwrap();
         fs::write(glibc_out.join("marker"), "glibc").unwrap();
         fs::write(hello_out.join("marker"), "hello").unwrap();
+        let hello_bin = hello_out.join("bin/hello");
+        fs::write(&hello_bin, "#!/bin/sh\necho hello-ran\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hello_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let glibc_out = glibc_out.to_string_lossy().into_owned();
         let hello_out = hello_out.to_string_lossy().into_owned();
@@ -200,6 +237,7 @@ mod tests {
                 name: Some("glibc-2.38".to_string()),
                 outputs: HashMap::from([("out".to_string(), glibc_out.clone())]),
                 build_inputs: vec![],
+                main_program: None,
             },
         );
         nodes.insert(
@@ -208,6 +246,7 @@ mod tests {
                 name: Some("hello-2.12.1".to_string()),
                 outputs: HashMap::from([("out".to_string(), hello_out.clone())]),
                 build_inputs: vec![glibc_out.clone()],
+                main_program: Some("hello".to_string()),
             },
         );
 
@@ -260,6 +299,24 @@ mod tests {
             panic!("expected the built target to symlink through to hello's marker file at {built_marker:?}: {e}")
         });
         assert_eq!(contents, "hello", "//:hello resolved to the wrong store path");
+
+        let run_output = std::process::Command::new(&buck2)
+            .arg("run")
+            .arg("//:hello")
+            .current_dir(&project_dir)
+            .output()
+            .expect("failed to invoke buck2 run");
+        assert!(
+            run_output.status.success(),
+            "buck2 run //:hello failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run_output.stdout),
+            String::from_utf8_lossy(&run_output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_output.stdout).trim(),
+            "hello-ran",
+            "buck2 run //:hello did not exec the main_program-wired binary"
+        );
 
         let _ = std::process::Command::new(&buck2)
             .arg("kill")
