@@ -9,11 +9,34 @@ Each generated target just symlinks to the (already-built) `/nix/store/...`
 path, so `buck2 build` on a generated target is effectively instant; nix
 did the actual building.
 
+## Installing
+
+```
+nix profile install github:codegod100/flake2buck
+```
+
+or run it without installing:
+
+```
+nix run github:codegod100/flake2buck -- --flake .#hello --out ./buck-proj
+```
+
+`nix` is a runtime dependency of the package (flake2buck shells out to it),
+so it's wired onto `PATH` automatically regardless of what's installed on
+the host.
+
 ## Building the tool
 
 ```
 cargo build --release
 ./target/release/flake2buck --help
+```
+
+or via the flake:
+
+```
+nix build
+./result/bin/flake2buck --help
 ```
 
 ## Usage
