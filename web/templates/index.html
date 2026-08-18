@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>flake2buck</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f1115;
+      --panel: #171a21;
+      --border: #2a2e38;
+      --text: #e6e8ee;
+      --muted: #8b93a3;
+      --accent: #7dd3a8;
+      --error-bg: #2a1418;
+      --error-border: #6b2530;
+      --error-text: #f3b4bd;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: flex;
+      justify-content: center;
+      padding: 48px 20px;
+    }
+    main { width: 100%; max-width: 640px; }
+    h1 { font-size: 1.4rem; margin: 0 0 4px; }
+    p.tagline { color: var(--muted); margin: 0 0 32px; }
+    form {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    label { font-size: 0.85rem; color: var(--muted); }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      margin-top: 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d0f14;
+      color: var(--text);
+      font: inherit;
+    }
+    input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    button {
+      padding: 10px 16px;
+      border-radius: 8px;
+      border: none;
+      background: var(--accent);
+      color: #0b1510;
+      font-weight: 600;
+      cursor: pointer;
+      font: inherit;
+    }
+    button:hover { filter: brightness(1.05); }
+    .hint { color: var(--muted); font-size: 0.8rem; }
+    .error {
+      margin-top: 20px;
+      padding: 14px 16px;
+      background: var(--error-bg);
+      border: 1px solid var(--error-border);
+      color: var(--error-text);
+      border-radius: 8px;
+      font-size: 0.9rem;
+    }
+    pre.log {
+      margin-top: 12px;
+      max-height: 320px;
+      overflow: auto;
+      background: #0d0f14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--muted);
+    }
+    footer { margin-top: 28px; color: var(--muted); font-size: 0.78rem; }
+    code { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>flake2buck</h1>
+    <p class="tagline">Give it a nix flake output. It'll build it, wrap it in a buck2 project, build that, and hand you the artifact.</p>
+
+    <form method="post" action="/build">
+      <div>
+        <label for="flake_ref">Flake output</label>
+        <input type="text" id="flake_ref" name="flake_ref" placeholder="github:NixOS/nixpkgs#hello" value="{{flake_ref}}" required autofocus />
+        <div class="hint">e.g. <code>github:NixOS/nixpkgs#hello</code> or <code>github:owner/repo#packageName</code></div>
+      </div>
+      <div>
+        <label for="token">Access token</label>
+        <input type="password" id="token" name="token" value="{{token}}" required />
+      </div>
+      <button type="submit">Build</button>
+      <div class="hint">Builds run for real — this can take a while for anything nontrivial, and the page will hang until it's done.</div>
+    </form>
+
+    {{extra}}
+
+    <footer>github.com/codegod100/flake2buck</footer>
+  </main>
+</body>
+</html>
